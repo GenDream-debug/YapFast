@@ -275,21 +275,18 @@ Don't want to take my word for it? Fair, the code's all right here.
 
 ### Windows 10 and 11
 
-1. Download `Yapfast-…-windows-x64-setup.exe` from the
+1. Download `Yapfast-…-windows-x64.zip` from the
    [latest release](https://github.com/GenDream-debug/YapFast/releases/latest).
-2. Run it. It installs just for you, with no administrator prompt. The
-   installer isn't signed yet, so SmartScreen may get nervous: choose **More
-   info**, then **Run anyway**.
+2. Extract the ZIP and double-click `yapfast.exe`. Windows may show a
+   SmartScreen warning because the app isn't signed.
 3. Yapfast shows a QR code. On your phone, open Discord, go to **Settings →
    Scan QR Code**, and point the camera at it.
 
-Rather skip the installer? The release has a portable ZIP too: extract it and
-double-click `yapfast.exe`. On an ARM64 PC, such as a Snapdragon laptop, take
-`Yapfast-…-windows-arm64.zip`: the installer is for x64 PCs only.
+This is a portable x64 build; there is no installer yet. On an ARM64 PC, such
+as a Snapdragon laptop, Windows can emulate the x64 build.
 
-Yapfast starts with Windows and waits in the tray, so messages and calls still
-reach you. Untick that in the installer, or turn it off later in **Settings →
-Advanced**.
+Yapfast can stay in the tray. Its startup behavior can be changed in
+**Settings → Advanced**.
 
 ### Linux
 
@@ -315,11 +312,13 @@ Then [build it yourself](#build-it-yourself).
 
 ### Updates
 
-Turn on **Check for updates** in **Settings → About**, and Yapfast tells you
-when a new release is out. To update, download and run the new Windows
-installer from the [latest release](https://github.com/GenDream-debug/YapFast/releases/latest).
-This fork does not have the original maintainer's private release-signing key,
-so the in-app **Update and restart** will not install its unsigned releases.
+Turn on **Check for updates** in **Settings → About** to see when a new release
+is out. To update, close Yapfast, extract the new ZIP from the
+[latest release](https://github.com/GenDream-debug/YapFast/releases/latest)
+over the old folder, and launch `yapfast.exe` again. Your account and session
+data stay in your Windows profile. This fork does not have the original
+maintainer's private release-signing key, so **Update and restart** will not
+install its unsigned releases.
 
 ### macOS
 
