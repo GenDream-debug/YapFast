@@ -1,0 +1,1217 @@
+//! The linked Discord account: its friends and requests, linking, the custom status, and what its snapshots list.
+
+use super::{members, *};
+
+impl Application {
+    pub(super) fn open_dm_screen(&mut self, screen: DmScreen) -> Vec<Effect> {
+        if self.state.dm_screen == Some(screen)
+            || self.state.navigation != Navigation::DirectMessages
+        {
+            return vec![];
+        }
+        let open = self.state.dm_screen.is_some();
+        // The add-friend page is part of the friends screen.
+        self.state.add_friend = None;
+        if !self.state.nav_walking {
+            let previous = self.state.place();
+            self.state.record_visit(previous, &HistoryPlace::Dm(screen));
+        }
+        self.state.dm_screen = Some(screen);
+        if open { vec![] } else { self.deselect() }
+    }
+
+    pub(super) fn add_friend(&mut self, username: String) -> Vec<Effect> {
+        let username = username.trim().trim_start_matches('@').to_lowercase();
+        let Some(dialog) = self
+            .state
+            .add_friend
+            .as_mut()
+            .filter(|dialog| !dialog.sending)
+        else {
+            return vec![];
+        };
+        if username.is_empty() {
+            return vec![];
+        }
+        dialog.sending = true;
+        dialog.outcome = None;
+        vec![Effect::Backend(Command::Discord(
+            DiscordCommand::AddFriend { username },
+        ))]
+    }
+
+    pub(super) fn set_custom_status(
+        &mut self,
+        emoji: Option<String>,
+        text: String,
+        clear_after: ClearAfter,
+    ) -> Vec<Effect> {
+        let text = text.trim().to_owned();
+        let emoji = emoji.filter(|emoji| !emoji.is_empty());
+        if text.is_empty() && emoji.is_none() {
+            return self.dispatch(Action::ClearCustomStatus);
+        }
+        let (emoji, emoji_id) = match emoji {
+            Some(name) if name.contains(':') => match self.status_emoji(&name) {
+                Ok(found) => (
+                    Some(found.text.trim_matches(':').to_owned()),
+                    Some(found.id),
+                ),
+                Err(error) => {
+                    if let Some(editor) = &mut self.state.status_editor {
+                        editor.error = Some(error.into());
+                    }
+                    return vec![];
+                }
+            },
+            emoji => (emoji, None),
+        };
+        let status = chat::CustomStatus {
+            text,
+            emoji,
+            emoji_id,
+            expires_at_ms: clear_after.at(chrono::Local::now()),
+        };
+        self.save_status(Some(status))
+    }
+
+    pub(super) fn answer_request(&self, accept: bool) -> Vec<Effect> {
+        match self.state.selected_room() {
+            Some(room) if room.request && self.state.discord_online => {
+                vec![Effect::Backend(Command::Discord(
+                    DiscordCommand::AnswerRequest {
+                        room: room.id.clone(),
+                        accept,
+                    },
+                ))]
+            }
+            _ => vec![],
+        }
+    }
+
+    /// Keeps the profile beside a one-to-one DM to the open DM's other
+    /// person, fetching the rest of a Discord profile once per person.
+    pub(super) fn show_panel_profile(&mut self) -> Vec<Effect> {
+        let room = self.state.one_to_one().filter(|_| self.state.profile_panel);
+        let Some((room, person)) = room.and_then(|room| Some((room, room.person.clone()?))) else {
+            self.state.panel_profile = None;
+            return vec![];
+        };
+        if self
+            .state
+            .panel_profile
+            .as_ref()
+            .is_some_and(|view| view.profile.id == person)
+        {
+            return vec![];
+        }
+        let fetch = room.network == Network::Discord && !self.state.preview;
+        let (room, profile) = (room.id.clone(), dm_profile(room, person.clone()));
+        self.state.panel_profile = Some(Arc::new(ProfileView {
+            profile,
+            large: false,
+            loading: fetch,
+            kept: false,
+            note: None,
+            ..Default::default()
+        }));
+        if fetch {
+            vec![Effect::Backend(Command::Discord(DiscordCommand::Profile {
+                room,
+                user: person,
+                effect: self.state.cosmetics.effects,
+                // The DM's panel draws no frame, so nothing of one is fetched.
+                frame: false,
+                badges: self.state.cosmetics.badges,
+            }))]
+        } else {
+            vec![]
+        }
+    }
+
+    /// Reading the newest messages of an unread Discord channel reads it,
+    /// as Discord's client does: once they're in view with the window in
+    /// front, and the "New" divider is placed, so the view isn't about to
+    /// jump to it, and Mark Unread didn't mark it unread since it opened. A
+    /// forum reads on showing it. Matrix rooms are read in the backend.
+    pub(super) fn mark_discord_read(&self) -> Vec<Effect> {
+        match self.state.selected_room() {
+            Some(room)
+                // A window of older messages doesn't read the newest.
+                if self.state.room_ready
+                    && !self.state.detached
+                    && (room.forum || self.state.reading && self.read_marker.is_none())
+                    && room.network == Network::Discord
+                    && (room.unread > 0 || room.mentions > 0)
+                    && self.held_unread.as_ref() != Some(&room.id) =>
+            {
+                vec![Effect::Backend(Command::MarkRead {
+                    room: room.id.clone(),
+                    sync: self.state.sync_discord_reads,
+                })]
+            }
+            _ => vec![],
+        }
+    }
+
+    pub(super) fn list_discord(&mut self) -> Vec<Effect> {
+        #[allow(unused_mut, reason = "only builds with Discord add to it")]
+        let mut effects = vec![];
+        #[cfg(feature = "discord")]
+        if let Some(snapshot) = &self.discord {
+            let rung: Vec<String> = self
+                .discord_index
+                .rooms()
+                .filter(|room| room.incoming)
+                .map(|room| room.id.clone())
+                .collect();
+            self.discord_index
+                .update(snapshot, self.state.show_hidden_channels);
+            // A call that starts ringing this account notifies once, unless
+            // it's set to Do Not Disturb.
+            let silent = self.state.do_not_disturb();
+            for room in self.discord_index.rooms() {
+                if room.incoming
+                    && !silent
+                    && !rung.contains(&room.id)
+                    && self.state.voice.room.as_ref() != Some(&room.id)
+                {
+                    let caller = room.people.first();
+                    effects.push(Effect::Notify(chat::Alert {
+                        room: room.id.clone(),
+                        title: room.name.clone(),
+                        body: match caller {
+                            Some(caller) if room.person.is_none() => {
+                                format!("{} is calling", caller.name)
+                            }
+                            _ => "Incoming call".into(),
+                        },
+                        picture: room
+                            .avatar
+                            .as_ref()
+                            .and_then(|avatar| self.state.pictures.get(avatar).cloned()),
+                        call: true,
+                        mention: false,
+                    }));
+                }
+            }
+        }
+        effects.extend(self.show_lists());
+        effects
+    }
+
+    /// How linking a Discord account goes, from [`Effect::LinkDiscord`].
+    #[cfg(feature = "discord")]
+    pub fn linking(&mut self, progress: crate::discord_link::Progress) -> Vec<Effect> {
+        use crate::discord_link::Progress;
+        // Linking that was stopped says nothing more.
+        let Some(link) = &mut self.state.discord_link else {
+            return vec![];
+        };
+        match progress {
+            Progress::Code(address) => *link = DiscordLink::Code(address),
+            Progress::Scanned(name) => *link = DiscordLink::Scanned(name),
+            // The browser shows the captcha; the dialog says so and can
+            // open it again.
+            Progress::Captcha(page) => {
+                *link = DiscordLink::Captcha(page.clone());
+                return vec![Effect::OpenPage(page)];
+            }
+            // A code that showed expired, so a new one replaces it. Without
+            // one, the service turned Yapfast away.
+            Progress::Expired if *link == DiscordLink::Starting => {
+                *link = DiscordLink::Failed(
+                    "Discord's login service closed the connection. Try again.".into(),
+                );
+            }
+            Progress::Expired => {
+                *link = DiscordLink::Starting;
+                return vec![Effect::LinkDiscord];
+            }
+            Progress::Failed(error) => *link = DiscordLink::Failed(error),
+            Progress::Linked => {
+                self.state.discord_link = None;
+                self.state.discord_linked = true;
+                // A running Yapfast connects the account; one without Matrix
+                // signs in with it.
+                return if self.state.account.is_some() {
+                    vec![Effect::Backend(Command::Discord(DiscordCommand::Start))]
+                } else {
+                    self.start(chat::Start::Restore)
+                };
+            }
+        }
+        vec![]
+    }
+
+    /// Sends the custom status to Discord from its dialog.
+    pub(super) fn save_status(&mut self, status: Option<chat::CustomStatus>) -> Vec<Effect> {
+        let Some(editor) = self
+            .state
+            .status_editor
+            .as_mut()
+            .filter(|editor| !editor.saving)
+        else {
+            return vec![];
+        };
+        editor.saving = true;
+        editor.error = None;
+        vec![Effect::Backend(Command::Discord(
+            DiscordCommand::SetCustomStatus(status),
+        ))]
+    }
+
+    /// The custom emoji for a status, by its `:name:` or its `name:id` key,
+    /// which only Nitro may use.
+    pub(super) fn status_emoji(&self, name: &str) -> Result<chat::CustomEmoji, &'static str> {
+        #[cfg(feature = "discord")]
+        if let Some(snapshot) = &self.discord {
+            if !snapshot
+                .account
+                .as_ref()
+                .is_some_and(|account| account.premium_type > 0)
+            {
+                return Err("A custom emoji in a status needs Discord Nitro.");
+            }
+            return snapshot
+                .servers
+                .iter()
+                .flat_map(|server| server.emojis.iter())
+                .find(|emoji| {
+                    emoji.available
+                        && (format!(":{}:", emoji.name) == name
+                            || format!("{}:{}", emoji.name, emoji.id) == name)
+                })
+                .map(|emoji| chat::CustomEmoji {
+                    text: format!(":{}:", emoji.name),
+                    id: emoji.id.clone(),
+                    animated: emoji.animated,
+                    usable: true,
+                    picture: yapfast_discord::ready::custom_emoji(
+                        &emoji.id,
+                        emoji.animated,
+                        chat::EMOJI_PICTURE_SIZE,
+                    ),
+                })
+                .ok_or("None of your servers has that emoji.");
+        }
+        let _ = name;
+        Err("Discord isn't linked on this device.")
+    }
+
+    pub(super) fn change_relationship(
+        &self,
+        user: String,
+        change: chat::RelationshipChange,
+        location: &'static str,
+    ) -> Vec<Effect> {
+        if self.state.discord_user.is_none() || self.state.preview {
+            return vec![];
+        }
+        vec![Effect::Backend(Command::Discord(
+            DiscordCommand::Relationship {
+                user,
+                change,
+                location,
+            },
+        ))]
+    }
+
+    /// Opens a dialog about a Discord user, from their DM's menu, their
+    /// menu as a server member or their profile's, which `location` names,
+    /// fetching the note it shows. A server's own dialogs open through
+    /// [`Self::ask_member`].
+    pub(super) fn ask_person(
+        &mut self,
+        user: String,
+        ask: PersonAsk,
+        location: &'static str,
+    ) -> Vec<Effect> {
+        if self.state.discord_user.is_none()
+            || self.state.preview
+            || self.state.relation(&user) == Relation::Me
+            || user.starts_with('@')
+        {
+            return vec![];
+        }
+        if ask == PersonAsk::Call && self.state.skip_call_prompt {
+            return self.call_person(user);
+        }
+        let friend = self.state.friends.iter().find(|friend| friend.id == user);
+        // As their DM names them, or the open channel, or their profile.
+        let name = self
+            .state
+            .dm_with(&user)
+            .map(|room| room.name.clone())
+            .or_else(|| self.state.person(&user).map(|person| person.name))
+            .or_else(|| friend.map(|friend| friend.name.clone()))
+            .or_else(|| {
+                self.state
+                    .profile
+                    .as_ref()
+                    .filter(|view| view.profile.id == user)
+                    .map(|view| view.profile.name.clone())
+            });
+        let Some(name) = name else {
+            return vec![];
+        };
+        let text = match ask {
+            PersonAsk::Note => None,
+            PersonAsk::Nickname => match friend {
+                Some(friend) => Some(friend.nickname.clone().unwrap_or_default()),
+                None => return vec![],
+            },
+            PersonAsk::Call | PersonAsk::Unfriend | PersonAsk::Block => Some(String::new()),
+            PersonAsk::ServerNickname | PersonAsk::Timeout | PersonAsk::Kick | PersonAsk::Ban => {
+                return vec![];
+            }
+        };
+        self.state.person_dialog = Some(PersonDialog {
+            user: user.clone(),
+            name,
+            ask,
+            location,
+            text,
+            saving: false,
+            error: None,
+            server: None,
+            choice: 0,
+        });
+        if ask == PersonAsk::Note {
+            vec![Effect::Backend(Command::Discord(DiscordCommand::Note {
+                user,
+            }))]
+        } else {
+            vec![]
+        }
+    }
+
+    /// Carries out what the person dialog asks for: saving the note or
+    /// nickname written, unfriending or blocking, or a member's change with
+    /// its reason.
+    pub(super) fn answer_person(&mut self, text: String) -> Vec<Effect> {
+        let Some(dialog) = self
+            .state
+            .person_dialog
+            .as_mut()
+            .filter(|dialog| !dialog.saving && dialog.text.is_some())
+        else {
+            return vec![];
+        };
+        let user = dialog.user.clone();
+        let location = dialog.location;
+        let text = text.trim().to_owned();
+        let command = match dialog.ask {
+            PersonAsk::Call => {
+                self.state.person_dialog = None;
+                return self.call_person(user);
+            }
+            PersonAsk::Note => DiscordCommand::SetNote { user, note: text },
+            PersonAsk::Nickname => DiscordCommand::SetNickname {
+                user,
+                nickname: text,
+            },
+            PersonAsk::Unfriend | PersonAsk::Block => {
+                let change = if dialog.ask == PersonAsk::Block {
+                    chat::RelationshipChange::Block
+                } else {
+                    chat::RelationshipChange::Unfriend
+                };
+                self.state.person_dialog = None;
+                // Discord's client names a confirmation by the menu it came from.
+                return self.change_relationship(user, change, location);
+            }
+            PersonAsk::ServerNickname | PersonAsk::Timeout | PersonAsk::Kick | PersonAsk::Ban => {
+                let Some(server) = dialog.server.clone() else {
+                    return vec![];
+                };
+                let change = members::change(dialog.ask, dialog.choice, text);
+                DiscordCommand::Member {
+                    server,
+                    user,
+                    change,
+                }
+            }
+        };
+        dialog.saving = true;
+        dialog.error = None;
+        vec![Effect::Backend(Command::Discord(command))]
+    }
+
+    /// Takes what the connected account says of itself into its row of the
+    /// switcher. The list is read when Yapfast starts, before the account
+    /// has connected, so a login linked before there could be several has
+    /// no name or picture in it until now; the connection's own data fills
+    /// them in, and keeps them current when they change.
+    #[cfg(feature = "discord")]
+    pub(super) fn describe_active_account(&mut self, username: &str, name: &str, avatar: &str) {
+        let active = self.state.discord_active.as_str();
+        let Some(row) = self
+            .state
+            .discord_accounts
+            .iter_mut()
+            .find(|account| account.id == active)
+        else {
+            return;
+        };
+        if !username.is_empty() && row.username != username {
+            username.clone_into(&mut row.username);
+        }
+        if !name.is_empty() && row.name != name {
+            name.clone_into(&mut row.name);
+        }
+        if !avatar.is_empty() && row.avatar.as_deref() != Some(avatar) {
+            row.avatar = Some(avatar.to_owned());
+        }
+    }
+
+    /// Asks for this account's recent mentions under the Mentions inbox's
+    /// filter. A filter that may list what the kept ones lack (a kind turned
+    /// back on, another server or all of them) lets them go until the answer
+    /// comes, as Discord's client clears its list; a narrower one keeps
+    /// them, the view hiding what it leaves out.
+    pub(super) fn load_recent_mentions(
+        &mut self,
+        query: crate::chat::MentionsQuery,
+    ) -> Vec<Effect> {
+        if self
+            .state
+            .recent_mentions_query
+            .as_ref()
+            .is_some_and(|before| query.widens(before))
+        {
+            self.state.recent_mentions = Arc::default();
+        }
+        self.state.recent_mentions_query = Some(query.clone());
+        if self.state.preview {
+            return vec![];
+        }
+        tracing::info!(?query, "asking for recent mentions");
+        vec![Effect::Backend(Command::Discord(
+            DiscordCommand::RecentMentions(query),
+        ))]
+    }
+
+    /// The account's recent mentions came for `query`, each with its room:
+    /// the newest first, as Discord lists them, up to [`RECENT_MENTIONS`].
+    /// They take the place of those kept, as Discord's client's first page
+    /// does; an answer to a query since changed is dropped.
+    pub(super) fn recent_mentions_came(
+        &mut self,
+        query: crate::chat::MentionsQuery,
+        result: Result<Vec<(String, ChatMessage)>, String>,
+    ) {
+        match result {
+            // One that came after the account was unlinked isn't kept.
+            Ok(_) if self.state.discord_user.is_none() => {}
+            Ok(_) if self.state.recent_mentions_query.as_ref() != Some(&query) => {
+                tracing::info!(?query, "dropped recent mentions for an old filter");
+            }
+            Ok(mentions) => {
+                let mut kept: Vec<_> = mentions
+                    .into_iter()
+                    .map(|(room, message)| (room, Arc::new(message)))
+                    .collect();
+                kept.sort_by_key(|(_, message)| std::cmp::Reverse(message.timestamp));
+                kept.truncate(RECENT_MENTIONS);
+                tracing::info!(kept = kept.len(), "listed recent mentions");
+                self.state.recent_mentions = Arc::new(kept);
+            }
+            Err(error) => {
+                tracing::warn!(%error, "could not list recent mentions");
+            }
+        }
+    }
+
+    /// Shows what a Discord snapshot says about the account and its lists.
+    #[cfg(feature = "discord")]
+    pub(super) fn show_snapshot(
+        &mut self,
+        snapshot: Arc<yapfast_discord::service::Snapshot>,
+    ) -> Vec<Effect> {
+        self.state.discord_online = snapshot.status == yapfast_discord::service::Status::Online;
+        if let Some(account) = &snapshot.account {
+            self.state.account_username =
+                Some(account.username.clone()).filter(|name| !name.is_empty());
+            self.describe_active_account(&account.username, &account.name, &account.avatar);
+        }
+        // Without Matrix, the account is Discord's.
+        #[cfg(not(feature = "matrix"))]
+        {
+            use yapfast_discord::service::Status;
+            self.state.online = self.state.discord_online;
+            if let Some(account) = &snapshot.account {
+                self.state.account_name = Some(account.name.clone());
+                self.state.account_real_avatar = Some(account.avatar.clone());
+                self.state.account_avatar = yapfast_discord::collectibles::local_custom_avatar()
+                    .or_else(|| Some(account.avatar.clone()));
+                self.state
+                    .account_real_decoration
+                    .clone_from(&account.decoration);
+                self.state.account_real_nameplate = account.nameplate.clone().map(Into::into);
+                self.state.account_decoration =
+                    yapfast_discord::collectibles::local_avatar_decoration()
+                        .or_else(|| account.decoration.clone());
+                self.state.account_nameplate = yapfast_discord::collectibles::local_nameplate()
+                    .or_else(|| account.nameplate.clone())
+                    .map(Into::into);
+            }
+            self.state.account_status = Some(match &snapshot.status {
+                Status::Online => "Online".into(),
+                Status::Connecting => "Connecting to Discord...".into(),
+                Status::Offline(reason) => reason.clone(),
+            });
+        }
+        self.state.discord_linked = true;
+        // Set the initial destination before the room index can select a DM.
+        if self.state.discord_user.is_none()
+            && snapshot.user_id.is_some()
+            && self.state.navigation == Navigation::DirectMessages
+            && self.state.selected.is_none()
+            && self.state.dm_screen.is_none()
+            && self.pending_open.is_none()
+        {
+            self.state.dm_screen = Some(DmScreen::Friends);
+        }
+        let user_changed = self.state.discord_user != snapshot.user_id;
+        if user_changed {
+            self.forget_activity_links();
+            yapfast_discord::collectibles::set_local_user(snapshot.user_id.as_deref());
+        }
+        self.state.discord_user.clone_from(&snapshot.user_id);
+        self.state.discord_presence =
+            Some(snapshot.presence.clone()).filter(|presence| !presence.is_empty());
+        if !Arc::ptr_eq(&self.state.discord_friends, &snapshot.friends) {
+            self.state.discord_friends = snapshot.friends.clone();
+            self.state.people_changed();
+        }
+        use yapfast_discord::service::Snapshot;
+        // The tracker shares each list of people between snapshots while it
+        // stays the same, so one the last snapshot shared shows already.
+        let earlier = self.discord.as_deref();
+        let changed = |same: fn(&Snapshot, &Snapshot) -> bool| {
+            earlier.is_none_or(|earlier| !same(earlier, &snapshot))
+        };
+        if changed(|a, b| Arc::ptr_eq(&a.blocked_list, &b.blocked_list)) {
+            self.state.discord_blocked = snapshot
+                .blocked_list
+                .iter()
+                .map(|blocked| chat::Blocked {
+                    id: blocked.user_id.clone(),
+                    name: blocked.name.clone(),
+                    username: blocked.username.clone(),
+                    avatar: Some(blocked.avatar.clone()),
+                })
+                .collect();
+            self.state.people_changed();
+        }
+        if changed(|a, b| Arc::ptr_eq(&a.favorites, &b.favorites)) {
+            self.state.channel_favorites = snapshot
+                .favorites
+                .entries
+                .iter()
+                .map(|entry| ChannelFavorite {
+                    id: entry.id.to_string(),
+                    name: entry.nickname.clone(),
+                    category: entry.kind == 2,
+                    reference: entry.kind == 1,
+                    parent: entry.parent_id.to_string(),
+                    position: entry.position,
+                    collapsed: entry.collapsed,
+                })
+                .collect();
+            self.state.favorites_visible = snapshot.favorites.shown();
+            self.state.favorites_muted = snapshot.favorites.muted;
+            self.state.list_changes = self.state.list_changes.wrapping_add(1);
+        }
+        if changed(|a, b| Arc::ptr_eq(&a.privacy, &b.privacy))
+            && let Some(dialog) = self.state.server_privacy.as_mut()
+            && !dialog.saving
+            && let Some(guild) = discord::parse_server(&dialog.server)
+        {
+            let p = snapshot.privacy.for_server(guild);
+            dialog.privacy = chat::ServerPrivacy {
+                direct_messages: p.direct_messages,
+                message_requests: p.message_requests,
+                activity_status: p.activity_status,
+                activity_joining: p.activity_joining,
+            };
+        }
+        self.state.discord_ignored = snapshot.ignored.clone();
+        self.state.discord_names = Some(snapshot.names.clone());
+        if changed(|a, b| Arc::ptr_eq(&a.friend_list, &b.friend_list)) {
+            self.state.friends = snapshot
+                .friend_list
+                .iter()
+                .map(|friend| chat::Friend {
+                    id: friend.user_id.clone(),
+                    name: friend.name.clone(),
+                    nickname: friend.nickname.clone(),
+                    avatar: Some(friend.avatar.clone()),
+                    decoration: friend.decoration.clone(),
+                    presence: friend.presence.map(discord::presence),
+                    activity: friend.activity.clone(),
+                    activities: friend.activities.clone(),
+                    since: friend.since,
+                    style: friend.style.map(|style| Arc::new(style.into())),
+                })
+                .collect();
+            self.state.people_changed();
+        }
+        self.state.custom_status =
+            snapshot
+                .custom_status
+                .as_ref()
+                .map(|custom| chat::CustomStatus {
+                    text: custom.text.clone(),
+                    emoji: custom.emoji_name.clone(),
+                    emoji_id: custom.emoji_id.clone(),
+                    expires_at_ms: custom.expires_at_ms,
+                });
+        self.state.discord_show_game = snapshot.show_game;
+        self.state.soundboard_volume = snapshot
+            .soundboard_volume
+            .unwrap_or(yapfast_discord::soundboard::DEFAULT_VOLUME);
+        if changed(|a, b| Arc::ptr_eq(&a.join_sounds, &b.join_sounds)) {
+            self.state.join_sounds = snapshot
+                .join_sounds
+                .iter()
+                .map(|join| JoinSound {
+                    server: join.server.clone(),
+                    sound: join.sound.clone(),
+                    guild: join.guild.clone(),
+                })
+                .collect();
+        }
+        if changed(|a, b| Arc::ptr_eq(&a.own_activities, &b.own_activities)) {
+            self.state.discord_activities = snapshot.own_activities.clone();
+        }
+        let playing = snapshot.playing.as_deref();
+        // Snapshots come often; the game rarely changes.
+        let shown = self.state.discord_playing.as_ref();
+        if shown.map(|shown| (shown.name.as_str(), shown.started_ms))
+            != playing.map(|playing| (playing.name.as_str(), playing.started_ms))
+        {
+            self.state.discord_playing = playing.map(|playing| chat::Playing {
+                name: playing.name.clone(),
+                started_ms: playing.started_ms,
+            });
+        }
+        if changed(|a, b| Arc::ptr_eq(&a.friend_requests, &b.friend_requests)) {
+            self.state.friend_requests = snapshot
+                .friend_requests
+                .iter()
+                .map(|request| chat::FriendRequest {
+                    id: request.user_id.clone(),
+                    name: request.name.clone(),
+                    avatar: Some(request.avatar.clone()),
+                    incoming: request.incoming,
+                    spam: request.spam,
+                })
+                .collect();
+            self.state.people_changed();
+        }
+        // The earlier snapshot still holds its servers' categories and roles,
+        // so sharing them means nothing about them changed.
+        let changed = self.discord.as_ref().is_none_or(|earlier| {
+            snapshot.servers.len() != earlier.servers.len()
+                || snapshot
+                    .servers
+                    .iter()
+                    .zip(&earlier.servers)
+                    .any(|(now, then)| {
+                        now.id != then.id
+                            || !Arc::ptr_eq(&now.categories, &then.categories)
+                            || !Arc::ptr_eq(&now.roles, &then.roles)
+                    })
+        });
+        if changed {
+            self.state.category_changes = self.state.category_changes.wrapping_add(1);
+        }
+        let emoji_changed = self.discord.as_ref().is_none_or(|earlier| {
+            snapshot.servers.len() != earlier.servers.len()
+                || snapshot
+                    .servers
+                    .iter()
+                    .zip(&earlier.servers)
+                    .any(|(now, then)| now.id != then.id || !Arc::ptr_eq(&now.emojis, &then.emojis))
+        });
+        let stickers_changed = self.discord.as_ref().is_none_or(|earlier| {
+            snapshot.servers.len() != earlier.servers.len()
+                || snapshot
+                    .servers
+                    .iter()
+                    .zip(&earlier.servers)
+                    .any(|(now, then)| {
+                        now.id != then.id || !Arc::ptr_eq(&now.stickers, &then.stickers)
+                    })
+        });
+        self.discord = Some(snapshot);
+        let mut effects = self.list_discord();
+        self.refresh_browse();
+        effects.extend(self.follow_server_settings());
+        effects.extend(self.follow_channel_settings());
+        effects.extend(self.mark_discord_read());
+        effects.extend(self.mark_aside_read());
+        // Posts that came to the forum on screen want their first messages.
+        effects.extend(self.ask_starters());
+        if emoji_changed {
+            self.emoji_cache_current = false;
+            effects.extend(self.prefetch_emoji());
+        }
+        effects.extend(self.prefetch_gifs());
+        effects.extend(self.prefetch_server_icons());
+        // The sticker picker's default packs, their pictures fetched ahead,
+        // so it opens at once.
+        effects.extend(self.load_sticker_packs());
+        // Every server's stickers come with the snapshot, as Discord's client
+        // reads them from READY: their pictures are fetched ahead as a list
+        // comes or changes, and an open picker lists what changed.
+        if stickers_changed {
+            if self.state.stickers.open {
+                self.follow_sticker_server();
+            }
+            effects.extend(self.prefetch_stickers());
+        }
+        effects.extend(self.ask_activity());
+        if user_changed && let Some(me) = self.state.discord_user.clone() {
+            let local = yapfast_discord::collectibles::local_cosmetics();
+            if let Some(sku) = local.profile_effect_sku {
+                effects.push(Effect::Backend(Command::Discord(
+                    DiscordCommand::FetchProfileEffect { sku },
+                )));
+            }
+            if let Some(sku) = local.profile_frame_sku {
+                effects.push(Effect::Backend(Command::Discord(
+                    DiscordCommand::FetchProfileFrame { user: me, sku },
+                )));
+            }
+        }
+        effects
+    }
+
+    /// Fetches every server's icon into the disk cache ahead of the sticker
+    /// and emoji pickers, whose rails show them all: each is a small picture,
+    /// and asking for them as a picker opens leaves the rail blank meanwhile.
+    #[cfg(feature = "discord")]
+    fn prefetch_server_icons(&mut self) -> Option<Effect> {
+        let prefetched = &mut self.server_icons_prefetched;
+        let icons: Vec<String> = self
+            .discord
+            .as_ref()?
+            .servers
+            .iter()
+            .filter_map(|server| server.icon.as_ref())
+            .filter_map(|url| {
+                if url.is_empty() || prefetched.contains(url) {
+                    return None;
+                }
+                prefetched.insert(url.clone());
+                (!yapfast_discord::cache::picture_is_kept(url)).then(|| url.clone())
+            })
+            .collect();
+        (!icons.is_empty()).then_some(Effect::Backend(Command::Discord(
+            DiscordCommand::PrefetchPictures(icons),
+        )))
+    }
+
+    /// Warms the account's custom emoji cache even if avatars or some emoji
+    /// were cached already. The URL set shared with the picker also catches
+    /// emoji added by a later snapshot without queuing the old ones again.
+    #[cfg(feature = "discord")]
+    fn prefetch_emoji(&mut self) -> Vec<Effect> {
+        self.cache_emoji_pictures()
+    }
+
+    /// Whether linking a Discord account can start: with none linked, or from
+    /// Manage Accounts, which adds one to those linked.
+    pub(super) fn can_link_discord(&self) -> bool {
+        let state = &self.state;
+        cfg!(feature = "discord")
+            && !state.preview
+            && (!state.discord_linked || state.manage_accounts.is_some())
+    }
+
+    /// Whether a Discord account with this id is linked on this device.
+    pub(super) fn linked_account(&self, id: &str) -> bool {
+        self.state
+            .discord_accounts
+            .iter()
+            .any(|account| account.id == id)
+    }
+
+    /// Leaves what belonged to the Discord account before after another
+    /// became the active one: everything it showed goes, and the new
+    /// account's snapshots fill it in again as they come.
+    pub(super) fn switched_discord(&mut self) -> Vec<Effect> {
+        let state = &mut self.state;
+        state.manage_accounts = None;
+        state.add_friend = None;
+        state.status_editor = None;
+        state.new_dm = None;
+        state.invite = None;
+        state.join = None;
+        state.oauth = None;
+        state.scheduled_event = None;
+        state.gift = None;
+        state.channel_dialog = None;
+        state.leave = None;
+        state.move_sync = None;
+        state.profile_editor = None;
+        state.forwarding = None;
+        state.add_people = None;
+        state.switch_voice = None;
+        state.reactions = None;
+        state.interaction_modal = None;
+        state.select_menu = None;
+        state.profile = None;
+        state.panel_profile = None;
+        state.account_name = None;
+        state.account_username = None;
+        state.account_avatar = None;
+        state.account_real_avatar = None;
+        state.account_decoration = None;
+        state.account_real_decoration = None;
+        state.account_nameplate = None;
+        state.account_real_nameplate = None;
+        state.account_profile = None;
+        state.discord_presence = None;
+        state.pending_watch = None;
+        state.pending_camera = None;
+        // As in Discord's client, the switch goes Home, to the friends list,
+        // with no way back to the account before's places. What was being
+        // written in its rooms goes too, so none of it is sent as this one.
+        let discord_room = |room: &str| Network::of(room) == Network::Discord;
+        state.drafts.retain(|room, _| !discord_room(room));
+        state.compose.retain(|room, _| !discord_room(room));
+        state.staged.retain(|room, _| !discord_room(room));
+        if state
+            .edit
+            .as_ref()
+            .is_some_and(|edit| discord_room(&edit.room))
+        {
+            state.edit = None;
+        }
+        state.nav_back.clear();
+        state.nav_forward.clear();
+        state.navigation = Navigation::DirectMessages;
+        state.dm_screen = Some(DmScreen::Friends);
+        let mut effects = self.deselect();
+        effects.extend(self.forget_discord());
+        self.state.discord_linked = true;
+        effects
+    }
+
+    /// Forgets the Discord account after it was unlinked.
+    pub(super) fn forget_discord(&mut self) -> Vec<Effect> {
+        #[cfg(feature = "discord")]
+        {
+            self.discord = None;
+            self.discord_index = discord::Index::default();
+            self.emoji_prefetched.clear();
+            self.emoji_cache_current = false;
+        }
+        self.state.discord_linked = false;
+        self.state.discord_online = false;
+        self.state.call_regions = None;
+        self.state.discord_user = None;
+        self.state.discord_friends = Arc::default();
+        self.state.discord_blocked.clear();
+        self.state.discord_ignored = Arc::default();
+        self.state.recent_mentions = Arc::default();
+        self.state.recent_mentions_query = None;
+        self.forget_activity_feed();
+        self.forget_activity_links();
+        #[cfg(feature = "discord")]
+        {
+            self.state.discord_names = None;
+        }
+        self.state.person_dialog = None;
+        self.state.server_privacy = None;
+        self.state.server_settings = None;
+        self.state.channel_settings = None;
+        self.state.browse = None;
+        self.state.onboarding = None;
+        self.pending_onboarding = None;
+        self.dismissed_onboarding.clear();
+        self.state.mfa.clear();
+        self.state.friends.clear();
+        self.state.friend_requests.clear();
+        self.state.people_changed();
+        self.state.custom_status = None;
+        self.state.discord_show_game = false;
+        self.state.discord_playing = None;
+        self.state.discord_activities = Default::default();
+        self.state.join_sounds.clear();
+        self.state.sound_catalog = None;
+        // Its typers' ends would come from the session that's gone, so
+        // they go now, as Discord's TypingStore empties when it connects.
+        self.state
+            .typing_dms
+            .retain(|room| Network::of(room) != Network::Discord);
+        self.state
+            .typing
+            .retain(|room, _| Network::of(room) != Network::Discord);
+        self.show_lists()
+    }
+
+    /// Applies client-side local-only Discord cosmetic overrides (visible only
+    /// locally; NEVER sent to Discord).
+    #[cfg(feature = "discord")]
+    pub(super) fn set_local_decorations(
+        &mut self,
+        cosmetics: yapfast_discord::collectibles::UserCosmetics,
+    ) -> Vec<Effect> {
+        if let Some(me) = self.state.discord_user.as_deref() {
+            yapfast_discord::collectibles::set_local_user(Some(me));
+        }
+        let prev_local = yapfast_discord::collectibles::local_cosmetics();
+        let effect_cleared =
+            prev_local.profile_effect_sku.is_some() && cosmetics.profile_effect_sku.is_none();
+        let effect_sku = cosmetics.profile_effect_sku.clone();
+        let frame_sku = cosmetics.profile_frame_sku.clone();
+        yapfast_discord::collectibles::set_local_cosmetics(cosmetics);
+
+        if effect_cleared {
+            if let Some(view) = &mut self.state.profile
+                && self.state.discord_user.as_deref() == Some(view.profile.id.as_str())
+            {
+                Arc::make_mut(view).profile.effect = None;
+            }
+            if let Some(view) = &mut self.state.panel_profile
+                && self.state.discord_user.as_deref() == Some(view.profile.id.as_str())
+            {
+                Arc::make_mut(view).profile.effect = None;
+            }
+            if let Some(own) = &mut self.state.account_profile {
+                Arc::make_mut(own).effect = None;
+            }
+        }
+
+        let mut effects = self.refresh_cosmetics_in_state();
+        if let Some(sku) = effect_sku {
+            effects.push(Effect::Backend(Command::Discord(
+                DiscordCommand::FetchProfileEffect { sku },
+            )));
+        } else if effect_cleared {
+            effects.extend(self.load_own_profile());
+        }
+        if let (Some(me), Some(sku)) = (self.state.discord_user.clone(), frame_sku) {
+            effects.push(Effect::Backend(Command::Discord(
+                DiscordCommand::FetchProfileFrame { user: me, sku },
+            )));
+        }
+        effects
+    }
+
+    /// Refreshes loaded account card, timeline messages, member list, and open
+    /// profiles from the multi-user `CosmeticRegistry`.
+    #[cfg(feature = "discord")]
+    fn refresh_cosmetics_in_state(&mut self) -> Vec<Effect> {
+        let effective_dec = yapfast_discord::collectibles::local_avatar_decoration()
+            .or_else(|| self.state.account_real_decoration.clone());
+        let effective_plate: Option<crate::chat::Nameplate> =
+            yapfast_discord::collectibles::local_nameplate()
+                .map(Into::into)
+                .or_else(|| self.state.account_real_nameplate.clone());
+        let effective_avatar = yapfast_discord::collectibles::local_custom_avatar()
+            .or_else(|| self.state.account_real_avatar.clone());
+
+        self.state.account_decoration = effective_dec.clone();
+        self.state.account_nameplate = effective_plate.clone();
+        if effective_avatar.is_some() {
+            self.state.account_avatar = effective_avatar.clone();
+        }
+
+        let me = self.state.discord_user.clone();
+        let style_for = |uid: u64| -> Option<Arc<crate::chat::NameStyle>> {
+            yapfast_discord::collectibles::local_name_style_for(uid)
+                .map(|s| Arc::new(crate::chat::NameStyle::from(s)))
+        };
+
+        // Update currently loaded messages for self and any synced peers.
+        let mut msg_changed = false;
+        for m in self.state.messages.iter() {
+            if let Ok(uid) = m.sender.parse::<u64>()
+                && (me.as_deref() == Some(m.sender.as_str())
+                    || yapfast_discord::collectibles::cosmetics_for(uid).is_some())
+            {
+                msg_changed = true;
+                break;
+            }
+        }
+        if msg_changed {
+            let updated: Vec<Arc<ChatMessage>> = self
+                .state
+                .messages
+                .iter()
+                .map(|m| {
+                    let Ok(uid) = m.sender.parse::<u64>() else {
+                        return m.clone();
+                    };
+                    let is_me = me.as_deref() == Some(m.sender.as_str());
+                    let synced = yapfast_discord::collectibles::cosmetics_for(uid);
+                    if !is_me && synced.is_none() {
+                        return m.clone();
+                    }
+                    let mut cloned = (**m).clone();
+                    if is_me {
+                        cloned.decoration = effective_dec.clone();
+                        cloned.style = style_for(uid);
+                        if let Some(av) = &effective_avatar {
+                            cloned.avatar = Some(av.clone());
+                        }
+                    } else if let Some(c) = synced {
+                        if let Some(d) = c.avatar_decoration {
+                            cloned.decoration = Some(Arc::from(d));
+                        }
+                        if let Some(s) = c.name_style {
+                            cloned.style = Some(Arc::new(crate::chat::NameStyle::from(s)));
+                        }
+                        if let Some(av) = c.custom_avatar {
+                            cloned.avatar = Some(av);
+                        }
+                    }
+                    Arc::new(cloned)
+                })
+                .collect();
+            self.state.messages = Arc::new(updated);
+        }
+
+        // Update loaded member list rows.
+        if let Some(Ok(members)) = &mut self.state.members {
+            let updated: Vec<ChatMember> = members
+                .iter()
+                .map(|m| {
+                    let Ok(uid) = m.id.parse::<u64>() else {
+                        return m.clone();
+                    };
+                    let is_me = me.as_deref() == Some(m.id.as_str());
+                    let synced = yapfast_discord::collectibles::cosmetics_for(uid);
+                    if !is_me && synced.is_none() {
+                        return m.clone();
+                    }
+                    let mut cloned = m.clone();
+                    if is_me {
+                        cloned.decoration = effective_dec.clone();
+                        cloned.nameplate = effective_plate.clone();
+                        cloned.style = style_for(uid);
+                        if let Some(av) = &effective_avatar {
+                            cloned.avatar = Some(av.clone());
+                        }
+                    } else if let Some(c) = synced {
+                        if let Some(p) = c.nameplate() {
+                            cloned.nameplate = Some(p.into());
+                        }
+                        if let Some(d) = c.avatar_decoration {
+                            cloned.decoration = Some(Arc::from(d));
+                        }
+                        if let Some(s) = c.name_style {
+                            cloned.style = Some(Arc::new(crate::chat::NameStyle::from(s)));
+                        }
+                        if let Some(av) = c.custom_avatar {
+                            cloned.avatar = Some(av);
+                        }
+                    }
+                    cloned
+                })
+                .collect();
+            *members = Arc::new(updated);
+        }
+
+        // Helper to apply local/synced overrides to an open Profile struct.
+        let apply_to_profile = |prof: &mut Profile| {
+            let Ok(uid) = prof.id.parse::<u64>() else {
+                return;
+            };
+            let is_me = me.as_deref() == Some(prof.id.as_str());
+            let c = yapfast_discord::collectibles::cosmetics_for(uid);
+            if is_me {
+                let local = yapfast_discord::collectibles::local_cosmetics();
+                prof.decoration = effective_dec.clone();
+                prof.style = style_for(uid);
+                if let Some(av) = &effective_avatar {
+                    prof.avatar = Some(av.clone());
+                }
+                if let Some(b) = local.banner {
+                    prof.banner = Some(b);
+                }
+                if let Some(t) = local.theme_colors {
+                    prof.theme = Some(t);
+                }
+                if let Some(e) = local.profile_effect_sku {
+                    prof.effect = Some(e);
+                }
+                if let Some(sku) = local.profile_frame_sku.as_deref() {
+                    if let Some(layers) = yapfast_discord::collectibles::catalog_frame_layers(sku) {
+                        prof.frame = layers.iter().map(Into::into).collect();
+                    }
+                } else {
+                    prof.frame = Default::default();
+                }
+            } else if let Some(c) = c {
+                if let Some(d) = c.avatar_decoration {
+                    prof.decoration = Some(Arc::from(d));
+                }
+                if let Some(s) = c.name_style {
+                    prof.style = Some(Arc::new(crate::chat::NameStyle::from(s)));
+                }
+                if let Some(av) = c.custom_avatar {
+                    prof.avatar = Some(av);
+                }
+                if let Some(b) = c.banner {
+                    prof.banner = Some(b);
+                }
+                if let Some(t) = c.theme_colors {
+                    prof.theme = Some(t);
+                }
+                if let Some(e) = c.profile_effect_sku {
+                    prof.effect = Some(e);
+                }
+                if let Some(sku) = c.profile_frame_sku.as_deref()
+                    && let Some(layers) = yapfast_discord::collectibles::catalog_frame_layers(sku)
+                {
+                    prof.frame = layers.iter().map(Into::into).collect();
+                }
+            }
+        };
+
+        if let Some(view) = &mut self.state.profile {
+            let mut updated = (**view).clone();
+            apply_to_profile(&mut updated.profile);
+            *view = Arc::new(updated);
+        }
+        if let Some(view) = &mut self.state.panel_profile {
+            let mut updated = (**view).clone();
+            apply_to_profile(&mut updated.profile);
+            *view = Arc::new(updated);
+        }
+        if let Some(own) = &mut self.state.account_profile {
+            let mut updated = (**own).clone();
+            apply_to_profile(&mut updated);
+            *own = Arc::new(updated);
+        }
+        if let Some(editor) = self.state.edited_profile()
+            && let Some(own) = editor.profile.as_mut()
+        {
+            apply_to_profile(&mut own.fallback);
+            self.state.profile_editor_changed();
+        }
+
+        let local = yapfast_discord::collectibles::local_cosmetics();
+        let mut urls = Vec::new();
+        if let Some(url) = effective_dec {
+            urls.push(url.to_string());
+        }
+        if let Some(plate) = effective_plate {
+            urls.push(plate.picture.to_string());
+        }
+        if let Some(b) = local.banner {
+            urls.push(b);
+        }
+        if let Some(av) = local.custom_avatar {
+            urls.push(av);
+        }
+        self.wanted_pictures(urls)
+    }
+}

@@ -1,0 +1,47 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: cachix/install-nix-action@v31
+        with:
+          github_access_token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build Windows x64 release packages
+        run: |
+          version=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)
+          if [[ "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match Cargo.toml version $version."
+            exit 1
+          fi
+          nix develop path:./nix#windows --command scripts/build-windows discord
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          assets=(
+            "target/dist/discord/Yapfast-${GITHUB_REF_NAME#v}-windows-x64-setup.exe"
+            "target/dist/discord/Yapfast-${GITHUB_REF_NAME#v}-windows-x64.zip"
+            "target/dist/discord/Yapfast-${GITHUB_REF_NAME#v}-source.zip"
+            "target/dist/discord/SHA256SUMS.txt"
+          )
+          for asset in "${assets[@]}"; do
+            if [[ ! -f "$asset" ]]; then
+              echo "::error::Expected release asset is missing: $asset"
+              exit 1
+            fi
+          done
+
+          gh release create "$GITHUB_REF_NAME" "${assets[@]}" --generate-notes
